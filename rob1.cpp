@@ -7,6 +7,9 @@
 //   Пробел   - пуск / остановка ленты
 //   + / -    - скорость ленты
 //   Z / X    - поворот манипулятора над лентой
+//   Вниз / Вверх - опустить / поднять захват манипулятора
+//   C        - захватить коробку (захват должен быть над коробкой на ленте)
+//   V        - отпустить коробку (бросок: учитывается скорость поворота руки)
 //   Esc      - выход
 
 #include <GL/glew.h>
@@ -48,13 +51,33 @@ uniform vec3 lightPos[3];
 uniform vec3 lightColor;
 uniform vec3 tint;
 uniform float specStrength, shininess, emissive, alpha;
+uniform sampler2DArray shadowMaps;   // one shadow map per lamp
+uniform mat4 lightSpace[3];
+
+// shadow amount (0 = lit, 1 = full shadow), PCF 3x3
+float shadowFactor(int i, vec3 N, vec3 L){
+    float ndl = max(dot(N, L), 0.0);
+    vec3 p = FragPos + N * (0.02 + 0.05 * (1.0 - ndl));    // normal offset against shadow acne
+    vec4 lp = lightSpace[i] * vec4(p, 1.0);
+    vec3 pc = lp.xyz / lp.w * 0.5 + 0.5;
+    if (pc.z > 1.0 || pc.x < 0.0 || pc.x > 1.0 || pc.y < 0.0 || pc.y > 1.0) return 0.0;
+    vec2 texel = 1.0 / vec2(textureSize(shadowMaps, 0).xy);
+    float sh = 0.0;
+    for (int x = -1; x <= 1; x++)
+        for (int y = -1; y <= 1; y++) {
+            float d = texture(shadowMaps, vec3(pc.xy + vec2(x, y) * texel, float(i))).r;
+            sh += (pc.z - 0.001 > d) ? 1.0 : 0.0;
+        }
+    return sh / 9.0;
+}
+
 void main(){
     vec3 base = texture(tex, UV).rgb * tint;
     if (emissive > 0.5) { FragColor = vec4(tint, alpha); return; }
     vec3 N = normalize(Normal);
-    if (!gl_FrontFacing) N = -N;               // двусторонние поверхности (стекло)
+    if (!gl_FrontFacing) N = -N;               // double-sided surfaces (glass)
     vec3 V = normalize(viewPos - FragPos);
-    vec3 res = 0.22 * lightColor * base;       // фоновое освещение
+    vec3 res = 0.22 * lightColor * base;       // ambient light
     for (int i = 0; i < 3; i++) {
         vec3 L = lightPos[i] - FragPos;
         float d = length(L); L /= d;
@@ -62,10 +85,22 @@ void main(){
         float diff = max(dot(N, L), 0.0);
         vec3 H = normalize(L + V);
         float spec = pow(max(dot(N, H), 0.0), shininess) * specStrength;
-        res += att * lightColor * (diff * base + vec3(spec));
+        float sh = shadowFactor(i, N, L);
+        res += att * lightColor * (1.0 - sh) * (diff * base + vec3(spec));
     }
     FragColor = vec4(res, alpha);
 }
+)";
+
+// Шейдеры прохода теней: только глубина с точки зрения лампы
+static const char* VS_SHADOW = R"(#version 330 core
+layout(location=0) in vec3 aPos;
+uniform mat4 model, lightSpace;
+void main(){ gl_Position = lightSpace * model * vec4(aPos, 1.0); }
+)";
+
+static const char* FS_SHADOW = R"(#version 330 core
+void main(){}
 )";
 
 static GLuint compile(GLenum type, const char* src) {
@@ -73,13 +108,16 @@ static GLuint compile(GLenum type, const char* src) {
     glShaderSource(s, 1, &src, nullptr);
     glCompileShader(s);
     GLint ok; glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) { char log[1024]; glGetShaderInfoLog(s, 1024, nullptr, log); std::printf("Shader error:\n%s\n", log); }
+    if (!ok) {
+        char log[2048]; glGetShaderInfoLog(s, 2048, nullptr, log);
+        std::printf("%s shader compile error:\n%s\n", type == GL_VERTEX_SHADER ? "VERTEX" : "FRAGMENT", log);
+    }
     return s;
 }
 
-static GLuint makeProgram() {
+static GLuint makeProgram(const char* vsSrc, const char* fsSrc) {
     GLuint p = glCreateProgram();
-    GLuint v = compile(GL_VERTEX_SHADER, VS), f = compile(GL_FRAGMENT_SHADER, FS);
+    GLuint v = compile(GL_VERTEX_SHADER, vsSrc), f = compile(GL_FRAGMENT_SHADER, fsSrc);
     glAttachShader(p, v); glAttachShader(p, f);
     glLinkProgram(p);
     GLint ok; glGetProgramiv(p, GL_LINK_STATUS, &ok);
@@ -208,7 +246,11 @@ static GLuint makeTexture(TexType type) {
 }
 
 // ---------------------------------------------------------------- состояние
-static GLuint prog;
+static GLuint prog, progShadow, curProg;
+static bool shadowPass = false;                 // true - рисуем только в карты теней
+static GLuint shadowTex = 0, shadowFBO = 0;
+static const int SHADOW_RES = 2048;
+static glm::mat4 lightSpace[3];
 static Mesh cube, cyl;
 static GLuint tex[T_COUNT];
 
@@ -224,6 +266,149 @@ static float armAngle = 0.0f;      // угол манипулятора, гра�
 
 static const glm::vec3 lampPos[3] = { {-3.0f, 3.3f, 0.0f}, {0.0f, 3.3f, 0.0f}, {3.0f, 3.3f, 0.0f} };
 
+// ---------------------------------------------------------------- коробки и захват манипулятора
+// BOX-LOGIC-BEGIN
+static const glm::vec3 ARM_PIVOT(-1.6f, 1.6f, -0.9f);   // ось поворота руки манипулятора
+static const float BELT_TOP = 0.925f;                    // высота верхней поверхности ленты
+static const float SPAN = 5.2f;                          // длина участка ленты, на котором едут коробки
+static const int   NBOX = 5;
+
+enum BoxState { ON_BELT, HELD, FALLING, ON_FLOOR };
+struct Box {
+    BoxState state = ON_BELT;
+    float phase = 0.0f, h = 0.3f, yaw = 0.0f, timer = 0.0f;
+    glm::vec3 pos = glm::vec3(0.0f), vel = glm::vec3(0.0f);
+};
+static Box boxes[NBOX];
+static float gripDrop = 0.0f;     // опускание захвата, м (0 - верхнее положение)
+static float armSpeed = 0.0f;     // угловая скорость руки, град/с (нужна для броска)
+
+// положение центра захвата в мировых координатах
+static glm::vec3 gripperPos() {
+    float a = glm::radians(armAngle);
+    return ARM_PIVOT + glm::vec3(std::sin(a), -0.12f - gripDrop, std::cos(a));
+}
+
+static int heldBox() {
+    for (int i = 0; i < NBOX; i++) if (boxes[i].state == HELD) return i;
+    return -1;
+}
+
+// с коробкой в захвате её дно не должно уходить ниже ленты
+static float maxGripDrop() {
+    int hb = heldBox();
+    return hb < 0 ? 0.5f : 0.475f - boxes[hb].h;
+}
+
+static float wrapPhase(float p) {
+    p = std::fmod(p, SPAN);
+    return p < 0.0f ? p + SPAN : p;
+}
+
+static float beltX(const Box& b) { return -SPAN / 2 + std::fmod(beltDist + b.phase, SPAN); }
+
+static void initBoxes() {
+    for (int i = 0; i < NBOX; i++) {
+        Box& b = boxes[i];
+        b.state = ON_BELT;
+        b.phase = i * (SPAN / NBOX);
+        b.h = 0.3f + 0.08f * (i % 2);
+        b.pos = glm::vec3(beltX(b), BELT_TOP + b.h / 2, 0.0f);
+    }
+}
+
+// Захват: коробка на ленте должна быть под захватом (по горизонтали не дальше 0,3 м, по высоте - почти вплотную)
+static void grabBox() {
+    if (heldBox() >= 0) return;
+    glm::vec3 g = gripperPos();
+    float gripBottom = g.y - 0.08f;
+    int best = -1; float bestD = 1e9f;
+    for (int i = 0; i < NBOX; i++) {
+        const Box& b = boxes[i];
+        if (b.state != ON_BELT) continue;
+        float dx = b.pos.x - g.x, dz = b.pos.z - g.z;
+        float d = std::sqrt(dx * dx + dz * dz);
+        float top = b.pos.y + b.h / 2;
+        if (d <= 0.3f && std::fabs(gripBottom - top) <= 0.1f && d < bestD) { best = i; bestD = d; }
+    }
+    if (best < 0) return;
+    float top = boxes[best].pos.y + boxes[best].h / 2;
+    boxes[best].state = HELD;
+    gripDrop = std::fmax(0.0f, (ARM_PIVOT.y - 0.12f - 0.08f) - top);   // захват смыкается на крышке коробки
+}
+
+// Бросок: коробка получает скорость точки на конце руки (касательную к дуге поворота)
+static void releaseBox() {
+    int hb = heldBox();
+    if (hb < 0) return;
+    Box& b = boxes[hb];
+    float a = glm::radians(armAngle), w = glm::radians(armSpeed);
+    const float THROW = 2.0f;                       // усиление броска
+    b.vel = glm::vec3(std::cos(a) * w * THROW, 0.0f, -std::sin(a) * w * THROW);
+    b.state = FALLING;
+}
+
+// в начале ленты должно быть свободное место для возвращаемой коробки
+static bool startFree() {
+    for (int i = 0; i < NBOX; i++)
+        if (boxes[i].state == ON_BELT && boxes[i].pos.x + SPAN / 2 < 0.6f) return false;
+    return true;
+}
+
+static void updateBoxes(float dt) {
+    glm::vec3 grip = gripperPos();
+    for (int i = 0; i < NBOX; i++) {
+        Box& b = boxes[i];
+        switch (b.state) {
+        case ON_BELT:
+            b.pos = glm::vec3(beltX(b), BELT_TOP + b.h / 2, 0.0f);
+            b.yaw = 0.0f;
+            break;
+        case HELD:
+            b.pos = glm::vec3(grip.x, grip.y - 0.08f - b.h / 2, grip.z);
+            b.yaw = armAngle;
+            break;
+        case FALLING: {
+            b.vel.y -= 9.81f * dt;
+            float prevY = b.pos.y;
+            b.pos += b.vel * dt;
+            b.pos.x = std::fmax(-9.8f, std::fmin(9.8f, b.pos.x));
+            b.pos.z = std::fmax(-5.8f, std::fmin(5.8f, b.pos.z));
+            float az = std::fabs(b.pos.z);
+            // коробка, упавшая на боковую направляющую рамы, соскальзывает с неё
+            if (std::fabs(b.pos.x) <= 3.15f && az > 0.3f && az < 0.62f && b.pos.y - b.h / 2 > 0.02f)
+                b.pos.z += (b.pos.z >= 0.0f ? 1.0f : -1.0f) * 0.8f * dt;
+            bool onTop = std::fabs(b.pos.x) < 2.59f && az <= 0.3f && prevY >= BELT_TOP + b.h / 2 - 0.02f;
+            float level = onTop ? BELT_TOP + b.h / 2 : b.h / 2;
+            if (b.pos.y <= level) {
+                if (onTop) {                                   // коробка упала на ленту и поехала дальше
+                    b.state = ON_BELT;
+                    b.phase = wrapPhase(b.pos.x + SPAN / 2 - beltDist);
+                    b.vel = glm::vec3(0.0f);
+                    b.yaw = 0.0f;
+                    b.pos = glm::vec3(beltX(b), level, 0.0f);
+                }
+                else {                                       // пол: небольшой отскок, затем покой
+                    b.pos.y = level;
+                    if (b.vel.y < -1.5f) { b.vel.y = -b.vel.y * 0.3f; b.vel.x *= 0.5f; b.vel.z *= 0.5f; }
+                    else { b.vel = glm::vec3(0.0f); b.state = ON_FLOOR; b.timer = 0.0f; }
+                }
+            }
+            break; }
+        case ON_FLOOR:
+            b.timer += dt;
+            if (b.timer > 4.0f && startFree()) {               // через 4 с коробка возвращается в начало ленты
+                b.state = ON_BELT;
+                b.phase = wrapPhase(-beltDist);
+                b.yaw = 0.0f;
+                b.pos = glm::vec3(beltX(b), BELT_TOP + b.h / 2, 0.0f);
+            }
+            break;
+        }
+    }
+}
+// BOX-LOGIC-END
+
 // ---------------------------------------------------------------- отрисовка
 struct Mat {
     TexType t = T_WHITE;
@@ -233,7 +418,12 @@ struct Mat {
 };
 
 static void draw(const Mesh& m, const glm::mat4& model, const Mat& mt) {
-    glUniformMatrix4fv(glGetUniformLocation(prog, "model"), 1, GL_FALSE, glm::value_ptr(model));
+    glUniformMatrix4fv(glGetUniformLocation(curProg, "model"), 1, GL_FALSE, glm::value_ptr(model));
+    if (shadowPass) {                       // в карту теней пишем только геометрию
+        glBindVertexArray(m.vao);
+        glDrawArrays(GL_TRIANGLES, 0, m.count);
+        return;
+    }
     glUniform3fv(glGetUniformLocation(prog, "tint"), 1, glm::value_ptr(mt.tint));
     glUniform2fv(glGetUniformLocation(prog, "uvScale"), 1, glm::value_ptr(mt.uvScale));
     glUniform2fv(glGetUniformLocation(prog, "uvOffset"), 1, glm::value_ptr(mt.uvOffset));
@@ -252,6 +442,7 @@ static glm::mat4 TRS(glm::vec3 pos, glm::vec3 scale) {
 
 // Цех: пол, стены, потолок
 static void drawRoom() {
+    if (shadowPass) return;     // стены и пол только принимают тени
     Mat floor; floor.t = T_CONCRETE; floor.uvScale = { 10, 6 }; floor.spec = 0.35f; floor.shin = 64;
     draw(cube, TRS({ 0, -0.05f, 0 }, { 20, 0.1f, 12 }), floor);
 
@@ -266,6 +457,7 @@ static void drawRoom() {
 
 // Подвесные лампы (составной объект: шнур + плафон)
 static void drawLamps() {
+    if (shadowPass) return;
     Mat cord; cord.t = T_METAL; cord.tint = glm::vec3(0.2f); cord.spec = 0.1f;
     Mat shade; shade.emissive = 1.0f; shade.tint = glm::vec3(1.0f, 0.95f, 0.8f);
     Mat cap; cap.t = T_METAL; cap.spec = 0.6f;
@@ -324,31 +516,40 @@ static void drawConveyor() {
     fw = glm::scale(fw, glm::vec3(0.4f, 0.12f, 0.4f));
     Mat fly; fly.t = T_RUBBER; fly.uvScale = { 3.0f, 1.0f }; fly.tint = glm::vec3(1.6f, 0.9f, 0.7f); fly.spec = 0.4f;
     draw(cyl, fw, fly);
+}
 
-    // коробки на ленте
-    const int N = 5; const float span = 5.2f;
+// Коробки (на ленте, в захвате манипулятора, в полёте и на полу)
+static void drawBoxes() {
     Mat box; box.t = T_CARDBOARD; box.spec = 0.05f;
-    for (int i = 0; i < N; i++) {
-        float x = -span / 2 + std::fmod(beltDist + i * (span / N), span);
-        float h = 0.3f + 0.08f * (i % 2);
-        draw(cube, TRS({ x, beltY + 0.025f + h / 2, 0 }, { 0.42f, h, 0.42f }), box);
+    for (int i = 0; i < NBOX; i++) {
+        const Box& b = boxes[i];
+        glm::mat4 m = glm::translate(glm::mat4(1.0f), b.pos);
+        m = glm::rotate(m, glm::radians(b.yaw), glm::vec3(0, 1, 0));
+        m = glm::scale(m, glm::vec3(0.42f, b.h, 0.42f));
+        draw(cube, m, box);
     }
 }
 
-// Поворотный манипулятор (составной объект, управляется Z / X)
+// Поворотный манипулятор (составной объект): Z / X - поворот, Вверх / Вниз - захват, C / V - взять / отпустить
 static void drawArm() {
     Mat metal; metal.t = T_METAL; metal.spec = 0.6f; metal.tint = glm::vec3(0.9f, 0.6f, 0.2f);
-    glm::vec3 pivot(-1.6f, 1.6f, -0.9f);
+    glm::vec3 pivot = ARM_PIVOT;
     draw(cube, TRS({ -1.6f, 0.05f, -0.9f }, { 0.4f, 0.1f, 0.4f }), metal);           // основание
     draw(cyl, TRS({ pivot.x, 0.85f, pivot.z }, { 0.12f, 1.5f, 0.12f }), metal);       // стойка
     glm::mat4 a = glm::translate(glm::mat4(1.0f), pivot);
     a = glm::rotate(a, glm::radians(armAngle), glm::vec3(0, 1, 0));
     draw(cube, glm::scale(glm::translate(a, glm::vec3(0, 0, 0.5f)), glm::vec3(0.1f, 0.1f, 1.0f)), metal);   // рука
-    draw(cube, glm::scale(glm::translate(a, glm::vec3(0, -0.12f, 1.0f)), glm::vec3(0.16f, 0.16f, 0.16f)), metal); // захват
+    // штанга и захват опускаются на gripDrop; пока коробка в захвате, захват подсвечен красным
+    Mat rod = metal; rod.tint = glm::vec3(0.3f);
+    draw(cube, glm::scale(glm::translate(a, glm::vec3(0, -0.04f - gripDrop / 2, 1.0f)), glm::vec3(0.03f, gripDrop + 0.02f, 0.03f)), rod);
+    Mat grip = metal;
+    if (heldBox() >= 0) grip.tint = glm::vec3(1.0f, 0.35f, 0.25f);
+    draw(cube, glm::scale(glm::translate(a, glm::vec3(0, -0.12f - gripDrop, 1.0f)), glm::vec3(0.16f, 0.16f, 0.16f)), grip); // захват
 }
 
 // Прозрачный защитный кожух над лентой (рисуется последним)
 static void drawGlassGuard() {
+    if (shadowPass) return;
     Mat glass; glass.alpha = 0.25f; glass.tint = glm::vec3(0.6f, 0.85f, 1.0f); glass.spec = 1.0f; glass.shin = 128;
     glDisable(GL_CULL_FACE);
     glDepthMask(GL_FALSE);
@@ -362,6 +563,8 @@ static void keyCb(GLFWwindow* w, int key, int, int action, int) {
     if (action != GLFW_PRESS) return;
     if (key == GLFW_KEY_ESCAPE) glfwSetWindowShouldClose(w, GLFW_TRUE);
     if (key == GLFW_KEY_SPACE) beltOn = !beltOn;
+    if (key == GLFW_KEY_C) grabBox();
+    if (key == GLFW_KEY_V) releaseBox();
     if (key == GLFW_KEY_EQUAL || key == GLFW_KEY_KP_ADD)       beltSpeed = std::fmin(beltSpeed + 0.15f, 2.0f);
     if (key == GLFW_KEY_MINUS || key == GLFW_KEY_KP_SUBTRACT)  beltSpeed = std::fmax(beltSpeed - 0.15f, 0.0f);
 }
@@ -402,6 +605,11 @@ static void processInput(GLFWwindow* w, float dt) {
     if (glfwGetKey(w, GLFW_KEY_X) == GLFW_PRESS) armAngle -= 60.0f * dt;
     if (armAngle > 70.0f) armAngle = 70.0f;
     if (armAngle < -70.0f) armAngle = -70.0f;
+    if (glfwGetKey(w, GLFW_KEY_DOWN) == GLFW_PRESS) gripDrop += 0.5f * dt;
+    if (glfwGetKey(w, GLFW_KEY_UP) == GLFW_PRESS)   gripDrop -= 0.5f * dt;
+    float maxDrop = maxGripDrop();
+    if (gripDrop > maxDrop) gripDrop = maxDrop;
+    if (gripDrop < 0.0f) gripDrop = 0.0f;
 }
 
 // ---------------------------------------------------------------- main
@@ -431,18 +639,62 @@ int main() {
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-    prog = makeProgram();
+    prog = makeProgram(VS, FS);
+    progShadow = makeProgram(VS_SHADOW, FS_SHADOW);
+    curProg = prog;
+
+    // массив из 3 карт теней (по одной на лампу) и framebuffer для рендера в них
+    glGenTextures(1, &shadowTex);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, shadowTex);
+    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH_COMPONENT24, SHADOW_RES, SHADOW_RES, 3, 0,
+        GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+    const float border[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    glTexParameterfv(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_BORDER_COLOR, border);
+    glGenFramebuffers(1, &shadowFBO);
+    glBindFramebuffer(GL_FRAMEBUFFER, shadowFBO);
+    glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, shadowTex, 0, 0);
+    glDrawBuffer(GL_NONE);
+    glReadBuffer(GL_NONE);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
     cube = makeCube();
     cyl = makeCylinder();
     for (int i = 0; i < T_COUNT; i++) tex[i] = makeTexture((TexType)i);
 
+    initBoxes();
     double prev = glfwGetTime();
     while (!glfwWindowShouldClose(win)) {
         double now = glfwGetTime();
         float dt = (float)(now - prev); prev = now;
         glfwPollEvents();
+        float armBefore = armAngle;
         processInput(win, dt);
+        armSpeed = dt > 0.0f ? (armAngle - armBefore) / dt : 0.0f;
         if (beltOn) beltDist += beltSpeed * dt;
+        updateBoxes(dt);
+
+        // ---- проход теней: сцена рисуется "глазами" каждой лампы (вид вниз)
+        glm::mat4 lproj = glm::perspective(glm::radians(120.0f), 1.0f, 0.5f, 15.0f);
+        for (int i = 0; i < 3; i++)
+            lightSpace[i] = lproj * glm::lookAt(lampPos[i], lampPos[i] + glm::vec3(0, -1, 0), glm::vec3(0, 0, 1));
+        glBindFramebuffer(GL_FRAMEBUFFER, shadowFBO);
+        glViewport(0, 0, SHADOW_RES, SHADOW_RES);
+        glUseProgram(progShadow);
+        curProg = progShadow; shadowPass = true;
+        for (int i = 0; i < 3; i++) {
+            glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, shadowTex, 0, i);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            glUniformMatrix4fv(glGetUniformLocation(progShadow, "lightSpace"), 1, GL_FALSE, glm::value_ptr(lightSpace[i]));
+            drawConveyor();     // отбрасывают тень конвейер, коробки и манипулятор
+            drawBoxes();
+            drawArm();
+        }
+        shadowPass = false; curProg = prog;
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
         int fbw, fbh; glfwGetFramebufferSize(win, &fbw, &fbh);
         if (fbh == 0) continue;
@@ -459,17 +711,23 @@ int main() {
         glUniform3fv(glGetUniformLocation(prog, "lightPos"), 3, glm::value_ptr(lampPos[0]));
         glUniform3f(glGetUniformLocation(prog, "lightColor"), 1.0f, 0.95f, 0.85f);
         glUniform1i(glGetUniformLocation(prog, "tex"), 0);
+        glUniform1i(glGetUniformLocation(prog, "shadowMaps"), 1);
+        glUniformMatrix4fv(glGetUniformLocation(prog, "lightSpace"), 3, GL_FALSE, glm::value_ptr(lightSpace[0]));
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, shadowTex);
         glActiveTexture(GL_TEXTURE0);
 
         drawRoom();
         drawLamps();
         drawConveyor();
+        drawBoxes();
         drawArm();
         drawGlassGuard();      // прозрачные объекты - в конце
 
-        char title[128];
-        std::snprintf(title, sizeof(title), "Ленточный конвейер | лента: %s, скорость %.2f м/с",
-            beltOn ? "работает" : "остановлена", beltSpeed);
+        char title[160];
+        std::snprintf(title, sizeof(title), "Ленточный конвейер | лента: %s, %.2f м/с | захват: %s, опущен на %.2f м",
+            beltOn ? "работает" : "остановлена", beltSpeed,
+            heldBox() >= 0 ? "держит коробку" : "свободен", gripDrop);
         glfwSetWindowTitle(win, title);
         glfwSwapBuffers(win);
     }
